@@ -1,0 +1,13 @@
+FROM node:18-alpine AS base
+
+WORKDIR /app
+
+COPY package.json package-lock.json* ./
+
+RUN npm install
+
+COPY . .
+
+ENV NODE_ENV=development
+
+CMD ["npm", "run", "dev"]

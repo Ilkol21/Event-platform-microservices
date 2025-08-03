@@ -1,0 +1,186 @@
+version: '3.8' # Використовуємо останню стабільну версію Docker Compose файлу
+
+services:
+  # --- База даних PostgreSQL ---
+  db:
+    image: postgres:15-alpine # Використовуємо легкий образ PostgreSQL 15
+    ports:
+      - "5432:5432" # Прокидаємо порт для доступу з хост-машини
+    environment: # Змінні оточення для налаштування БД
+      POSTGRES_DB: event_platform_db
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+    volumes: # Зберігаємо дані БД на вашій машині, щоб вони не зникали при перезапуску контейнера
+      - db_data:/var/lib/postgresql/data
+    healthcheck: # Перевірка стану готовності БД
+      test: ["CMD-SHELL", "pg_isready -U user -d event_platform_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # --- Redis (кеш, черги) ---
+  redis:
+    image: redis:7-alpine # Легкий образ Redis 7
+    ports:
+      - "6379:6379" # Прокидаємо порт
+    command: redis-server --appendonly yes # Включаємо збереження даних на диск
+    volumes: # Зберігаємо дані Redis
+      - redis_data:/data
+
+  # --- RabbitMQ (брокер повідомлень) ---
+  rabbitmq:
+    image: rabbitmq:3-management-alpine # RabbitMQ з веб-інтерфейсом управління
+    ports:
+      - "5672:5672" # Стандартний порт AMQP
+      - "15672:15672" # Порт для веб-інтерфейсу (доступно за адресою http://localhost:15672)
+    environment: # Дані для входу в RabbitMQ
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+
+  # --- Kafka та Zookeeper ---
+  zookeeper: # Zookeeper потрібен для управління кластером Kafka
+    image: confluentinc/cp-zookeeper:7.5.3 # Використовуємо образ Confluent Platform
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    ports:
+      - "9092:9092"
+      - "9093:9093" # Внутрішній порт для комунікації між контейнерами
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181 # Підключаємося до Zookeeper
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9093,PLAINTEXT_HOST://localhost:9092 # Як інші сервіси та хост будуть підключатися до Kafka
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    depends_on:
+      - zookeeper # Залежить від Zookeeper, запускається після нього
+
+  # --- Kafka UI (опціонально, але дуже зручно для перегляду топіків/повідомлень) ---
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest # Зручний веб-інтерфейс для Kafka
+    ports:
+      - "8080:8080" # Порт для доступу до Kafka UI (http://localhost:8080)
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local-kafka
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9093 # Вказуємо адресу нашого Kafka контейнера
+    depends_on:
+      - kafka # Залежить від Kafka
+  # --- Users Service (NestJS) ---
+  users-service:
+    build:
+      context: ./users-service # Вказує Docker, де шукати Dockerfile та контекст для збірки.
+      # Припускається, що папка users-service знаходиться поруч з docker-compose.yml.
+      dockerfile: Dockerfile   # Назва файлу Dockerfile всередині папки users-service.
+    ports:
+      - "3000:3000" # Прокидаємо порт 3000 контейнера на порт 3000 вашої хост-машини
+    environment:
+      # Ці змінні оточення будуть доступні всередині контейнера users-service.
+      # Важливо використовувати їх у вашому NestJS app.module.ts.
+      DATABASE_HOST: db # Ім'я сервісу PostgreSQL у Docker мережі
+      DATABASE_PORT: 5432
+      DATABASE_USER: user
+      DATABASE_PASSWORD: password
+      DATABASE_NAME: event_platform_db
+      JWT_SECRET: qchhKTgJa7q5djDSMqhRRyz0rQaCkTbMDqL8nGqYXBCeCG4qet4DG2I3D4LloJ2w
+    depends_on: # Цей сервіс залежить від db, тому він запуститься після того, як db буде здоровою.
+      db:
+        condition: service_healthy # Чекаємо, поки PostgreSQL повністю завантажиться і буде готовий приймати підключення
+
+    # --- Events Service (Laravel) ---
+  events-service:
+      build:
+        context: ./events-service # Шлях до Dockerfile для events-service
+        dockerfile: Dockerfile
+      ports:
+        - "8000:80" # Мапимо порт контейнера 80 на хост 8000
+      volumes:
+        - ./events-service:/var/www/html # Монтуємо код Laravel
+        - /var/www/html/vendor # Щоб хост не конфліктував з vendor у контейнері
+      environment:
+        DB_CONNECTION: pgsql # Вказуємо PostgreSQL
+        DB_HOST: db # Назва сервісу бази даних у Docker Compose
+        DB_PORT: 5432
+        DB_DATABASE: event_platform_db
+        DB_USERNAME: user
+        DB_PASSWORD: password
+        APP_KEY: base64:arayYO4g7qPliW6hFPp2rzoLUMFmXnGAvua5uf2+zas= # Це буде згенеровано Laravel, але краще мати тут placeholder
+        JWT_SECRET: qchhKTgJa7q5djDSMqhRRyz0rQaCkTbMDqL8nGqYXBCeCG4qet4DG2I3D4LloJ2w
+      depends_on:
+        db:
+          condition: service_healthy # Залежимо від healthy стану бази даних
+      entrypoint: [ "/bin/sh", "-c" ]
+      command: [ "apache2-foreground && php artisan optimize:clear && php artisan config:cache" ] # <-- Це змусить його очистити і закешувати конфігурацію при старті
+
+        # --- Frontend (Next.js) ---
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      NEXT_PUBLIC_USERS_API_URL: http://users-service:3000
+      NEXT_PUBLIC_EVENTS_API_URL: http://events-service:80/api
+    depends_on:
+      - users-service
+      - events-service
+    command: npm run dev
+          # Для продакшену, використовуйте CMD з Dockerfile:
+          # command: npm start
+  statistics-service:
+    build:
+      context: ./statistics-service
+      dockerfile: Dockerfile
+    volumes:
+      - ./statistics-service:/app
+      - /app/node_modules
+    environment:
+      # Налаштування RabbitMQ
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASSWORD: guest
+      DATABASE_HOST: statistics-database
+      DATABASE_PORT: 5432
+      DATABASE_USER: user
+      DATABASE_PASSWORD: password
+      DATABASE_NAME: statistics_db
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      statistics-database:
+        condition: service_healthy
+  statistics-database:
+    image: postgres:15-alpine
+    ports:
+      - "5433:5432" # Прокидаємо на інший порт, щоб уникнути конфлікту з основною БД
+    environment:
+      POSTGRES_DB: statistics_db
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+    volumes:
+      - statistics_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U user -d statistics_db" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+volumes: # Визначення persistent volumes для зберігання даних
+  db_data:
+  redis_data:
+  statistics_db_data:
